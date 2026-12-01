@@ -2,6 +2,7 @@ import asyncio
 import audioop
 import json
 import logging
+import math
 import os
 import pathlib
 import tempfile
@@ -9,10 +10,12 @@ import time
 import uuid
 from datetime import datetime, timedelta
 from datetime import time as dtime
+from typing import Optional
 
 import aiohttp
 import discord
 import yt_dlp
+from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
@@ -25,8 +28,7 @@ if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN is not set.")
 
 
-intents = discord.Intents.default()
-intents.message_content = True
+intents = discord.Intents.default()  # slash commands don't need the message content intent
 
 
 class MyBot(commands.Bot):
@@ -41,6 +43,13 @@ class MyBot(commands.Bot):
                 pass
         weekly_report_loop.start()
 
+        # Register the slash commands with Discord so they show up with autocomplete.
+        try:
+            synced = await self.tree.sync()
+            print(f"Synced {len(synced)} slash commands.")
+        except Exception as error:
+            print(f"Couldn't sync slash commands: {error}")
+
     async def close(self):
         weekly_report_loop.cancel()
         session = getattr(self, "http_session", None)
@@ -50,7 +59,7 @@ class MyBot(commands.Bot):
 
 
 bot = MyBot(
-    command_prefix="!",
+    command_prefix=commands.when_mentioned,  # commands are slash commands: /play
     intents=intents,
     help_command=None,  # we provide our own !help below
 )
@@ -198,11 +207,40 @@ now_playing = {}
 mixers = {}
 
 
-class MixerSource(discord.AudioSource):
-    """Wraps a song and lets a short sound (the focus beep) play on top of it."""
+DEFAULT_VOLUME = 100  # percent
+MAX_VOLUME = 150
+VOLUME_STEP = 10
 
-    def __init__(self, music):
+
+def get_volume(guild_id):
+    return guild_cfg(guild_id).get("volume", DEFAULT_VOLUME)
+
+
+def change_volume(guild_id, percent):
+    """Set the music volume for a server. It applies live and is remembered."""
+    percent = max(0, min(MAX_VOLUME, int(percent)))
+    guild_cfg(guild_id)["volume"] = percent
+    save_data()
+    mixer = mixers.get(guild_id)
+    if mixer:
+        mixer.volume = percent / 100
+    return percent
+
+
+def volume_text(percent):
+    filled = round(percent / MAX_VOLUME * 10)
+    text = f"Volume: **{percent}%** `{'▮' * filled}{'▯' * (10 - filled)}`"
+    if percent > 100:
+        text += "\nAbove 100% can distort loud songs."
+    return text
+
+
+class MixerSource(discord.AudioSource):
+    """Wraps a song to control its volume and let the focus beep play on top of it."""
+
+    def __init__(self, music, volume=1.0):
         self.music = music
+        self.volume = volume  # 1.0 = normal; changes apply immediately
         self.overlay = None
 
     def add_overlay(self, source):
@@ -212,6 +250,8 @@ class MixerSource(discord.AudioSource):
 
     def read(self):
         data = self.music.read()
+        if data and self.volume != 1.0:
+            data = audioop.mul(data, 2, self.volume)  # the beep is not affected
         overlay = self.overlay
         if overlay is not None:
             extra = overlay.read()
@@ -301,6 +341,7 @@ def fetch_track(query):
         "title": title,
         "page_url": info.get("webpage_url") or query,
         "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
         "path": str(path),
     }
 
@@ -336,15 +377,36 @@ async def ensure_voice(ctx):
     return vc
 
 
-async def play_next(guild, text_channel):
-    """Play the next song in the queue, if there is one."""
+def build_now_playing_embed(track):
+    """The "Now playing" card, with the song's thumbnail when YouTube gives us one."""
+    title = track["title"].replace("[", "(").replace("]", ")")
+    if len(title) > 200:
+        title = title[:199].rstrip() + "…"
+    title = discord.utils.escape_markdown(title)
+
+    embed = discord.Embed(
+        title="Now playing",
+        description=f"**[{title}]({track['page_url']})**" if track.get("page_url") else f"**{title}**",
+        color=discord.Color.blurple(),
+    )
+    if track.get("duration"):
+        embed.add_field(name="Length", value=fmt_clock(track["duration"]))
+    if track.get("requested_by"):
+        embed.add_field(name="Requested by", value=track["requested_by"])
+    if track.get("thumbnail"):
+        embed.set_thumbnail(url=track["thumbnail"])  # use set_image for a big picture instead
+    return embed
+
+
+async def play_next(guild, text_channel, announce=True):
+    """Play the next song in the queue. Returns the track that started, or None."""
     vc = guild.voice_client
     queue = queues.get(guild.id)
 
     if vc is None or not vc.is_connected() or not queue:
-        return
+        return None
     if vc.is_playing() or vc.is_paused():
-        return  # the song stays in the queue until the current one ends
+        return None  # the song stays in the queue until the current one ends
 
     track = queue.pop(0)
     path = track["path"]
@@ -352,10 +414,10 @@ async def play_next(guild, text_channel):
     if not os.path.exists(path):
         print(f"Audio file missing for {track['title']}: {path}")
         await text_channel.send(f"Couldn't play **{track['title']}**, skipping it.")
-        await play_next(guild, text_channel)
-        return
+        return await play_next(guild, text_channel, announce)
 
-    mixer = MixerSource(discord.FFmpegPCMAudio(path, **FFMPEG_OPTIONS))
+    source = discord.FFmpegPCMAudio(path, **FFMPEG_OPTIONS)
+    mixer = MixerSource(source, volume=get_volume(guild.id) / 100)
     mixers[guild.id] = mixer
     now_playing[guild.id] = track
 
@@ -370,7 +432,9 @@ async def play_next(guild, text_channel):
         asyncio.run_coroutine_threadsafe(play_next(guild, text_channel), bot.loop)
 
     vc.play(mixer, after=after_playing)
-    await text_channel.send(f"Now playing: **{track['title']}**")
+    if announce:
+        await text_channel.send(embed=build_now_playing_embed(track))
+    return track
 
 
 # ---- queue display helpers ------------------------------------------------
@@ -418,6 +482,8 @@ def build_queue_embed(queue, current):
         description="\n\n".join(parts),
         color=discord.Color.blurple(),
     )
+    if current and current.get("thumbnail"):
+        embed.set_thumbnail(url=current["thumbnail"])
     if queue:
         total = sum(t.get("duration") or 0 for t in queue)
         footer = f"{len(queue)} song{'s' if len(queue) != 1 else ''} in the queue"
@@ -446,7 +512,10 @@ WEEKLY_REPORT_HOUR = 9
 # Sessions are saved here so stats and weekly reports survive restarts.
 DATA_FILE = pathlib.Path(__file__).with_name("focus_data.json")
 
-# user_id -> {"task": asyncio.Task, "ends_at": datetime}
+MIN_RECORD_SECONDS = 60       # a timer stopped sooner than this isn't saved to the stats
+MAX_PAUSE_SECONDS = 60 * 60   # a timer paused for longer than this is ended
+
+# user_id -> session dict (see new_focus_session)
 focus_sessions = {}
 
 
@@ -691,32 +760,122 @@ async def play_beep(ctx):
     )
 
 
-async def run_focus(ctx, minutes, started):
+class SessionContext:
+    """What a running focus timer needs from the command that started it.
+
+    A slash command's own reply expires after 15 minutes, but timers last up to
+    two hours, so the timer talks through the channel instead.
+    """
+
+    def __init__(self, ctx):
+        self.author = ctx.author
+        self.guild = ctx.guild
+        self.channel = ctx.channel
+
+    async def send(self, *args, **kwargs):
+        return await self.channel.send(*args, **kwargs)
+
+
+def new_focus_session(minutes, started):
+    return {
+        "task": None,
+        "minutes": minutes,
+        "started": started,
+        "remaining": minutes * 60.0,   # seconds left as of segment_start
+        "segment_start": started,      # when the current running stretch began
+        "paused": False,
+        "paused_at": None,
+        "paused_total": 0.0,
+        "wake": asyncio.Event(),       # tells the timer task that pause/resume happened
+    }
+
+
+def focus_remaining(session):
+    if session["paused"]:
+        return session["remaining"]
+    return max(0.0, session["remaining"] - (time.time() - session["segment_start"]))
+
+
+def pause_focus(session):
+    session["remaining"] = focus_remaining(session)
+    session["paused"] = True
+    session["paused_at"] = time.time()
+    session["wake"].set()
+
+
+def resume_focus(session):
+    now = time.time()
+    session["paused_total"] += now - session["paused_at"]
+    session["paused"] = False
+    session["paused_at"] = None
+    session["segment_start"] = now
+    session["wake"].set()
+
+
+def save_partial_session(ctx, session):
+    """Count the time that was focused in a timer that ended early."""
+    focused = session["minutes"] * 60 - focus_remaining(session)
+    if focused >= MIN_RECORD_SECONDS:
+        record_session(ctx, session["started"], focused, completed=False)
+
+
+async def run_focus(ctx, session):
+    minutes, started = session["minutes"], session["started"]
+    expired = False
     try:
-        await asyncio.sleep(minutes * 60)
+        while True:
+            if session["paused"]:
+                try:
+                    await asyncio.wait_for(session["wake"].wait(), timeout=MAX_PAUSE_SECONDS)
+                except asyncio.TimeoutError:
+                    expired = True
+                    break
+                session["wake"].clear()
+                continue
+
+            remaining = focus_remaining(session)
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(session["wake"].wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break  # the time is up
+            session["wake"].clear()  # woken by pause or resume: look at the state again
     except asyncio.CancelledError:
         # Stopped or replaced early: still count the time that was focused.
-        elapsed = time.time() - started
-        if elapsed >= 60:
-            record_session(ctx, started, elapsed, completed=False)
+        save_partial_session(ctx, session)
         raise
     finally:
         # Only remove our own entry (not a newer session that replaced us).
-        session = focus_sessions.get(ctx.author.id)
-        if session and session["task"] is asyncio.current_task():
+        if focus_sessions.get(ctx.author.id) is session:
             focus_sessions.pop(ctx.author.id, None)
+
+    if expired:
+        save_partial_session(ctx, session)
+        try:
+            await ctx.send(
+                f"{ctx.author.mention} Your focus timer was paused for too long, so I ended it. "
+                "The time you focused still counts."
+            )
+        except discord.HTTPException as error:
+            print(f"Couldn't send the focus expiry message: {error}")
+        return
 
     ended = time.time()
     record_session(ctx, started, minutes * 60, completed=True)
+
+    description = (
+        f"**{fmt_duration(minutes * 60)}** focused, "
+        f"from <t:{int(started)}:t> to <t:{int(ended)}:t>."
+    )
+    if session["paused_total"] >= 60:
+        description += f" Paused for {fmt_duration(session['paused_total'])}."
 
     embed = build_stats_embed(
         ctx.author.id,
         "Focus session complete",
         discord.Color.green(),
-        description=(
-            f"**{fmt_duration(minutes * 60)}** focused, "
-            f"from <t:{int(started)}:t> to <t:{int(ended)}:t>."
-        ),
+        description=description,
     )
     try:
         await ctx.send(
@@ -748,22 +907,22 @@ async def on_ready():
 # AI chat commands
 # ---------------------------------------------------------------------------
 
-@bot.command()
+@bot.hybrid_command(name="chat", description="Chat with the AI")
+@app_commands.describe(message="What you want to say")
 @commands.cooldown(1, 5, commands.BucketType.user)
 async def chat(ctx, *, message: str):
-    """Chat with the AI."""
     if len(message) > MAX_INPUT_CHARS:
         await ctx.send(f"That's a bit long. Keep it under {MAX_INPUT_CHARS} characters.")
         return
 
+    await ctx.defer()  # the AI can take longer than Discord's 3 second reply limit
     key = (ctx.channel.id, ctx.author.id)
 
-    async with ctx.typing():
-        try:
-            reply = await ask_ai(key, message)
-        except ChatError as error:
-            await ctx.send(str(error))
-            return
+    try:
+        reply = await ask_ai(key, message)
+    except ChatError as error:
+        await ctx.send(str(error))
+        return
 
     # Never let the AI ping @everyone or roles.
     no_pings = discord.AllowedMentions.none()
@@ -771,9 +930,8 @@ async def chat(ctx, *, message: str):
         await ctx.send(chunk, allowed_mentions=no_pings)
 
 
-@bot.command(name="chatreset")
+@bot.hybrid_command(name="chatreset", description="Make the AI forget your conversation")
 async def chat_reset(ctx):
-    """Forget the current conversation."""
     chat_history.pop((ctx.channel.id, ctx.author.id), None)
     await ctx.send("Okay, I've forgotten our conversation.")
 
@@ -782,10 +940,12 @@ async def chat_reset(ctx):
 # Music commands
 # ---------------------------------------------------------------------------
 
-@bot.command()
+@bot.hybrid_command(name="play", description="Play or queue a song from a link or search")
+@app_commands.describe(query="A link, or words to search for")
 @commands.guild_only()
 async def play(ctx, *, query: str):
-    """Play a link or search text from YouTube and other supported sites."""
+    await ctx.defer()  # looking up a song can take longer than the 3 second reply limit
+
     vc = await ensure_voice(ctx)
     if vc is None:
         return
@@ -793,19 +953,18 @@ async def play(ctx, *, query: str):
     # The lock keeps songs in the order the commands were sent, even if several
     # arrive together and one finishes downloading before another.
     async with fetch_lock(ctx.guild.id):
-        async with ctx.typing():
-            try:
-                track = await asyncio.to_thread(fetch_track, query)
-            except TrackRejected as error:
-                await ctx.send(str(error))
-                return
-            except Exception as error:
-                print(f"Could not fetch {query!r}: {error}")
-                await ctx.send("I couldn't find or load that. Try a different link or search.")
-                return
+        try:
+            track = await asyncio.to_thread(fetch_track, query)
+        except TrackRejected as error:
+            await ctx.send(str(error))
+            return
+        except Exception as error:
+            print(f"Could not fetch {query!r}: {error}")
+            await ctx.send("I couldn't find or load that. Try a different link or search.")
+            return
 
         if ctx.voice_client is None:
-            # Someone used !stop while this song was downloading.
+            # Someone used /stop while this song was downloading.
             await delete_file(track["path"])
             await ctx.send("I left the voice channel, so I dropped that song.")
             return
@@ -816,11 +975,16 @@ async def play(ctx, *, query: str):
     vc = ctx.voice_client
     if vc.is_playing() or vc.is_paused():
         await ctx.send(f"Added to queue: **{track['title']}**")
+        return
+
+    started = await play_next(ctx.guild, ctx.channel, announce=False)
+    if started:
+        await ctx.send(embed=build_now_playing_embed(started))
     else:
-        await play_next(ctx.guild, ctx.channel)
+        await ctx.send("I couldn't start that song. Please try again.")
 
 
-@bot.command()
+@bot.hybrid_command(name="skip", description="Skip the current song")
 @commands.guild_only()
 async def skip(ctx):
     vc = ctx.voice_client
@@ -831,7 +995,7 @@ async def skip(ctx):
         await ctx.send("Nothing is playing.")
 
 
-@bot.command()
+@bot.hybrid_command(name="pause", description="Pause the music")
 @commands.guild_only()
 async def pause(ctx):
     vc = ctx.voice_client
@@ -842,7 +1006,7 @@ async def pause(ctx):
         await ctx.send("Nothing is playing.")
 
 
-@bot.command()
+@bot.hybrid_command(name="resume", description="Resume the music")
 @commands.guild_only()
 async def resume(ctx):
     vc = ctx.voice_client
@@ -853,7 +1017,7 @@ async def resume(ctx):
         await ctx.send("Nothing is paused.")
 
 
-@bot.command(name="queue")
+@bot.hybrid_command(name="queue", description="Show what's playing and what's up next")
 @commands.guild_only()
 async def show_queue(ctx):
     queue = queues.get(ctx.guild.id, [])
@@ -866,10 +1030,9 @@ async def show_queue(ctx):
     await ctx.send(embed=build_queue_embed(queue, current))
 
 
-@bot.command()
+@bot.hybrid_command(name="stop", description="Stop the music, clear the queue and leave")
 @commands.guild_only()
 async def stop(ctx):
-    """Stop the music, clear the queue, and leave the voice channel."""
     # Clear first so nothing auto-plays next, and delete songs that never played.
     for track in queues.pop(ctx.guild.id, []):
         await delete_file(track["path"])
@@ -883,17 +1046,49 @@ async def stop(ctx):
         await ctx.send("I'm not in a voice channel.")
 
 
+@bot.hybrid_command(name="volume", description="Show or set the music volume")
+@app_commands.describe(level=f"Volume in percent (0-{MAX_VOLUME}). Leave empty to see the current volume")
+@commands.guild_only()
+async def volume(ctx, level: Optional[app_commands.Range[int, 0, MAX_VOLUME]] = None):
+    if level is None:
+        await ctx.send(volume_text(get_volume(ctx.guild.id)))
+        return
+    await ctx.send(volume_text(change_volume(ctx.guild.id, level)))
+
+
+@bot.hybrid_command(name="volumeup", description="Turn the music volume up")
+@app_commands.describe(step=f"How many percent to add (default {VOLUME_STEP})")
+@commands.guild_only()
+async def volume_up(ctx, step: app_commands.Range[int, 1, 100] = VOLUME_STEP):
+    current = get_volume(ctx.guild.id)
+    if current >= MAX_VOLUME:
+        await ctx.send(f"Already at the maximum ({MAX_VOLUME}%).")
+        return
+    await ctx.send(volume_text(change_volume(ctx.guild.id, current + step)))
+
+
+@bot.hybrid_command(name="volumedown", description="Turn the music volume down")
+@app_commands.describe(step=f"How many percent to remove (default {VOLUME_STEP})")
+@commands.guild_only()
+async def volume_down(ctx, step: app_commands.Range[int, 1, 100] = VOLUME_STEP):
+    current = get_volume(ctx.guild.id)
+    if current <= 0:
+        await ctx.send("The volume is already at 0%.")
+        return
+    await ctx.send(volume_text(change_volume(ctx.guild.id, current - step)))
+
+
 # ---------------------------------------------------------------------------
 # Focus timer commands
 # ---------------------------------------------------------------------------
 
-@bot.command()
-async def focus(ctx, minutes: int = 25):
-    """Start a focus timer (20-120 minutes)."""
+@bot.hybrid_command(name="focus", description="Start a focus timer")
+@app_commands.describe(minutes=f"How long to focus ({MIN_FOCUS_MINUTES}-{MAX_FOCUS_MINUTES} minutes)")
+async def focus(ctx, minutes: app_commands.Range[int, MIN_FOCUS_MINUTES, MAX_FOCUS_MINUTES] = 25):
     if not MIN_FOCUS_MINUTES <= minutes <= MAX_FOCUS_MINUTES:
         await ctx.send(
             f"Pick a time between {MIN_FOCUS_MINUTES} and {MAX_FOCUS_MINUTES} minutes. "
-            "Example: `!focus 45`"
+            "Example: `/focus 45`"
         )
         return
 
@@ -907,29 +1102,63 @@ async def focus(ctx, minutes: int = 25):
         save_data()
 
     started = time.time()
-    ends_at = datetime.now() + timedelta(minutes=minutes)
-    task = asyncio.create_task(run_focus(ctx, minutes, started))
-    focus_sessions[ctx.author.id] = {"task": task, "ends_at": ends_at}
+    session = new_focus_session(minutes, started)
+    session["task"] = asyncio.create_task(run_focus(SessionContext(ctx), session))
+    focus_sessions[ctx.author.id] = session
 
+    ends_at = int(started + minutes * 60)
     await ctx.send(
         f"Focus session started for **{minutes} minutes**. "
-        f"I'll ping you <t:{int(ends_at.timestamp())}:R>. Good luck!"
+        f"I'll ping you <t:{ends_at}:R>. Good luck!"
     )
 
 
-@bot.command(name="focusleft")
+@bot.hybrid_command(name="focuspause", description="Pause your focus timer")
+async def focus_pause(ctx):
+    session = focus_sessions.get(ctx.author.id)
+    if not session:
+        await ctx.send("You don't have an active focus session. Try `/focus 25`.")
+        return
+    if session["paused"]:
+        await ctx.send("Your timer is already paused. Use `/focusresume` to continue.")
+        return
+
+    pause_focus(session)
+    left = max(1, math.ceil(focus_remaining(session) / 60))
+    await ctx.send(
+        f"Timer paused with about **{left} minute(s)** left. Use `/focusresume` to continue "
+        f"(I'll end it after {MAX_PAUSE_SECONDS // 60} minutes of pause)."
+    )
+
+
+@bot.hybrid_command(name="focusresume", description="Resume your paused focus timer")
+async def focus_resume(ctx):
+    session = focus_sessions.get(ctx.author.id)
+    if not session:
+        await ctx.send("You don't have an active focus session. Try `/focus 25`.")
+        return
+    if not session["paused"]:
+        await ctx.send("Your timer isn't paused.")
+        return
+
+    resume_focus(session)
+    ends_at = int(time.time() + focus_remaining(session))
+    await ctx.send(f"Timer resumed. I'll ping you <t:{ends_at}:R>.")
+
+
+@bot.hybrid_command(name="focusleft", description="See how much time is left on your focus timer")
 async def focus_left(ctx):
     session = focus_sessions.get(ctx.author.id)
     if not session:
-        await ctx.send("You don't have an active focus session. Try `!focus 25`.")
+        await ctx.send("You don't have an active focus session. Try `/focus 25`.")
         return
 
-    remaining = session["ends_at"] - datetime.now()
-    minutes_left = max(1, int(remaining.total_seconds() // 60))
-    await ctx.send(f"About **{minutes_left} minute(s)** left in your focus session.")
+    left = max(1, math.ceil(focus_remaining(session) / 60))
+    state = " (paused)" if session["paused"] else ""
+    await ctx.send(f"About **{left} minute(s)** left in your focus session{state}.")
 
 
-@bot.command(name="focusstop")
+@bot.hybrid_command(name="focusstop", description="Cancel your focus timer")
 async def focus_stop(ctx):
     session = focus_sessions.pop(ctx.author.id, None)
     if not session:
@@ -940,9 +1169,8 @@ async def focus_stop(ctx):
     await ctx.send("Focus session cancelled. The time you focused still counts.")
 
 
-@bot.command(name="focusstats")
+@bot.hybrid_command(name="focusstats", description="See your focus stats")
 async def focus_stats(ctx):
-    """Show your own focus stats."""
     embed = build_stats_embed(
         ctx.author.id,
         f"Focus stats for {ctx.author.display_name}",
@@ -951,21 +1179,19 @@ async def focus_stats(ctx):
     await ctx.send(embed=embed)
 
 
-@bot.command(name="weeklychannel")
+@bot.hybrid_command(name="weeklychannel", description="Post the weekly focus report in this channel")
 @commands.guild_only()
 @commands.has_permissions(manage_guild=True)
 async def weekly_channel(ctx):
-    """Post the weekly focus report in this channel."""
     guild_cfg(ctx.guild.id)["report_channel"] = ctx.channel.id
     save_data()
     await ctx.send("Weekly focus reports will be posted in this channel.")
 
 
-@bot.command(name="weeklyreport")
+@bot.hybrid_command(name="weeklyreport", description="Post this week's focus report now")
 @commands.guild_only()
 @commands.has_permissions(manage_guild=True)
 async def weekly_report(ctx):
-    """Post this week's report so far (Monday until now)."""
     now = datetime.now()
     week_start = datetime.combine(now.date() - timedelta(days=now.weekday()), dtime.min)
     embed = build_report_embed(
@@ -984,49 +1210,52 @@ async def weekly_report(ctx):
 # Help and error handling
 # ---------------------------------------------------------------------------
 
-@bot.command(name="help")
+@bot.hybrid_command(name="help", description="Show what the bot can do")
 async def commands_help(ctx):
     await ctx.send(
         "**AI chat**\n"
-        "`!chat <message>` - Chat with the AI\n"
-        "`!chatreset` - Make the AI forget your conversation\n\n"
+        "`/chat` - Chat with the AI\n"
+        "`/chatreset` - Make the AI forget your conversation\n\n"
         "**Music** (join a voice channel first)\n"
-        "`!play <link or search>` - Play or queue a song\n"
-        "`!pause` / `!resume` - Pause or resume\n"
-        "`!skip` - Skip the current song\n"
-        "`!queue` - Show what's playing and up next\n"
-        "`!stop` - Stop, clear the queue, and leave\n\n"
+        "`/play` - Play or queue a song from a link or search\n"
+        "`/pause` / `/resume` - Pause or resume\n"
+        "`/skip` - Skip the current song\n"
+        "`/queue` - Show what's playing and up next\n"
+        "`/volume`, `/volumeup`, `/volumedown` - Change the volume\n"
+        "`/stop` - Stop, clear the queue, and leave\n\n"
         "**Focus timer**\n"
-        f"`!focus <{MIN_FOCUS_MINUTES}-{MAX_FOCUS_MINUTES}>` - Start a timer in minutes (default 25). "
+        f"`/focus` - Start a timer ({MIN_FOCUS_MINUTES}-{MAX_FOCUS_MINUTES} minutes). "
         "Join a voice channel to hear a beep when it ends\n"
-        "`!focusleft` - See time remaining\n"
-        "`!focusstop` - Cancel your timer\n"
-        "`!focusstats` - See your focus stats\n"
-        "`!weeklychannel` - (Manage Server) Post weekly reports in this channel\n"
-        "`!weeklyreport` - (Manage Server) Post this week's report now"
+        "`/focuspause` / `/focusresume` - Pause or resume your timer\n"
+        "`/focusleft` - See time remaining\n"
+        "`/focusstop` - Cancel your timer\n"
+        "`/focusstats` - See your focus stats\n"
+        "`/weeklychannel` - (Manage Server) Post weekly reports in this channel\n"
+        "`/weeklyreport` - (Manage Server) Post this week's report now"
     )
 
 
 @bot.event
 async def on_command_error(ctx, error):
-    if isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send(
-            "You're missing something. Try `!help` to see how the command works."
-        )
-    elif isinstance(error, commands.BadArgument):
-        await ctx.send(
-            "That doesn't look right. Try `!help` to see how the command works."
-        )
-    elif isinstance(error, commands.CommandOnCooldown):
-        await ctx.send(f"Slow down! Try again in {error.retry_after:.0f}s.")
-    elif isinstance(error, commands.MissingPermissions):
-        await ctx.send("You need the Manage Server permission to use that.")
-    elif isinstance(error, commands.NoPrivateMessage):
-        await ctx.send("That command only works in a server.")
-    elif isinstance(error, commands.CommandNotFound):
+    if isinstance(error, commands.CommandNotFound):
         return
+
+    if isinstance(error, commands.CommandOnCooldown):
+        message = f"Slow down! Try again in {error.retry_after:.0f}s."
+    elif isinstance(error, commands.MissingPermissions):
+        message = "You need the Manage Server permission to use that."
+    elif isinstance(error, commands.NoPrivateMessage):
+        message = "That command only works in a server."
+    elif isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
+        message = "That doesn't look right. Try `/help` to see how the command works."
     else:
-        print(f"Error in command {ctx.command}: {error}")
+        print(f"Error in command {ctx.command}: {error!r}")
+        message = "Something went wrong running that command."
+
+    try:
+        await ctx.send(message)
+    except discord.HTTPException:
+        pass
 
 
 bot.run(TOKEN, log_level=logging.INFO)
