@@ -5,12 +5,13 @@ import logging
 import math
 import os
 import pathlib
+import random
 import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta
 from datetime import time as dtime
-from typing import Optional
+from typing import Literal, Optional
 
 import aiohttp
 import discord
@@ -27,6 +28,8 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN is not set.")
 
+if not discord.opus.is_loaded():
+    discord.opus.load_opus("/opt/homebrew/opt/opus/lib/libopus.dylib")
 
 intents = discord.Intents.default()  # slash commands don't need the message content intent
 
@@ -61,7 +64,7 @@ class MyBot(commands.Bot):
 bot = MyBot(
     command_prefix=commands.when_mentioned,  # commands are slash commands: /play
     intents=intents,
-    help_command=None,  # we provide our own !help below
+    help_command=None,  # we provide our own /help below
 )
 
 
@@ -192,7 +195,7 @@ YTDL_OPTIONS = {
     "format": "bestaudio[abr<=80]/bestaudio/best",
     "noplaylist": True,
     "quiet": True,
-    "default_search": "ytsearch",  # lets !play accept plain search text
+    "default_search": "ytsearch",  # lets /play accept plain search text
     "retries": 3,
     "socket_timeout": 15,
 }
@@ -205,6 +208,12 @@ queues = {}
 now_playing = {}
 # guild_id -> MixerSource wrapping the current song (lets us overlay a beep)
 mixers = {}
+# guild_id -> "off" | "queue" | "song"  (what happens to a song after it plays)
+loop_modes = {}
+# guild_ids where /skip was just used (so "repeat song" moves on instead of repeating)
+skip_flags = set()
+# keeps background tasks (like loading a playlist) from being garbage collected
+background_tasks = set()
 
 
 DEFAULT_VOLUME = 100  # percent
@@ -277,7 +286,7 @@ class TrackRejected(Exception):
     """A song we won't play. The message is safe to show to users."""
 
 
-# guild_id -> lock, so several !play commands at once are queued in order
+# guild_id -> lock, so several /play commands at once are queued in order
 fetch_locks = {}
 
 
@@ -398,6 +407,35 @@ def build_now_playing_embed(track):
     return embed
 
 
+async def finish_track(guild, text_channel, track, mixer, error):
+    """Runs when a song ends, is skipped or stops: clean up, loop it, or play the next."""
+    if error:
+        print(f"Player error: {error}")
+    if mixers.get(guild.id) is mixer:
+        mixers.pop(guild.id, None)
+    if now_playing.get(guild.id) is track:
+        now_playing.pop(guild.id, None)
+
+    skipped = guild.id in skip_flags
+    skip_flags.discard(guild.id)
+    mode = loop_modes.get(guild.id, "off")
+
+    if mode != "off" and guild.voice_client is not None and os.path.exists(track["path"]):
+        # Looping: keep the downloaded file and put the song back in the queue.
+        queue = queues.setdefault(guild.id, [])
+        if mode == "song" and not skipped:
+            queue.insert(0, track)  # repeat it right away
+        else:
+            queue.append(track)     # it goes to the back of the line
+    else:
+        await delete_file(track["path"])
+
+    queue = queues.get(guild.id) or []
+    # Don't post a new "Now playing" card when the very same song is simply repeating.
+    announce = not queue or queue[0] is not track
+    await play_next(guild, text_channel, announce=announce)
+
+
 async def play_next(guild, text_channel, announce=True):
     """Play the next song in the queue. Returns the track that started, or None."""
     vc = guild.voice_client
@@ -422,14 +460,10 @@ async def play_next(guild, text_channel, announce=True):
     now_playing[guild.id] = track
 
     def after_playing(error):
-        if error:
-            print(f"Player error: {error}")
-        if mixers.get(guild.id) is mixer:
-            mixers.pop(guild.id, None)
-        if now_playing.get(guild.id) is track:
-            now_playing.pop(guild.id, None)
-        asyncio.run_coroutine_threadsafe(delete_file(path), bot.loop)
-        asyncio.run_coroutine_threadsafe(play_next(guild, text_channel), bot.loop)
+        # This runs on the audio thread, so hand the real work to the event loop.
+        asyncio.run_coroutine_threadsafe(
+            finish_track(guild, text_channel, track, mixer, error), bot.loop
+        )
 
     vc.play(mixer, after=after_playing)
     if announce:
@@ -463,7 +497,7 @@ def format_track(track, max_title=55):
     return line
 
 
-def build_queue_embed(queue, current):
+def build_queue_embed(queue, current, loop_mode="off"):
     parts = []
     if current:
         parts.append("**Now playing**\n" + format_track(current))
@@ -475,7 +509,7 @@ def build_queue_embed(queue, current):
             lines.append(f"*...and {extra} more*")
         parts.append("**Up next**\n" + "\n".join(lines))
     else:
-        parts.append("**Up next**\n*Nothing queued. Add songs with `!play`.*")
+        parts.append("**Up next**\n*Nothing queued. Add songs with `/play`.*")
 
     embed = discord.Embed(
         title="Music queue",
@@ -484,13 +518,252 @@ def build_queue_embed(queue, current):
     )
     if current and current.get("thumbnail"):
         embed.set_thumbnail(url=current["thumbnail"])
+    footer = []
     if queue:
         total = sum(t.get("duration") or 0 for t in queue)
-        footer = f"{len(queue)} song{'s' if len(queue) != 1 else ''} in the queue"
+        text = f"{len(queue)} song{'s' if len(queue) != 1 else ''} in the queue"
         if total:
-            footer += f" · {fmt_clock(total)} total"
-        embed.set_footer(text=footer)
+            text += f" · {fmt_clock(total)} total"
+        footer.append(text)
+    if loop_mode != "off":
+        footer.append(f"Loop: {loop_mode}")
+    if footer:
+        embed.set_footer(text=" · ".join(footer))
     return embed
+
+
+# ---------------------------------------------------------------------------
+# Recent songs, playlists and queueing helpers (saved locally)
+# ---------------------------------------------------------------------------
+
+# Everyone's recent songs and playlists are saved on this computer, in this file.
+MUSIC_FILE = pathlib.Path(__file__).with_name("music_data.json")
+HISTORY_LIMIT = 25        # recent songs remembered per person
+MAX_PLAYLISTS = 10        # playlists per person
+MAX_PLAYLIST_SONGS = 30   # songs per playlist (all are downloaded when it plays)
+
+
+def load_music_data():
+    try:
+        data = json.loads(MUSIC_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("unexpected file contents")
+    except FileNotFoundError:
+        data = {}
+    except ValueError:
+        backup = MUSIC_FILE.with_suffix(".bak")
+        try:
+            os.replace(MUSIC_FILE, backup)
+            print(f"{MUSIC_FILE.name} was unreadable; moved it to {backup.name}.")
+        except OSError:
+            pass
+        data = {}
+    data.setdefault("history", {})    # user_id -> [song, ...] newest first
+    data.setdefault("playlists", {})  # user_id -> {name: [song, ...]}
+    return data
+
+
+def save_music_data():
+    tmp = MUSIC_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(music_data), encoding="utf-8")
+    os.replace(tmp, MUSIC_FILE)
+
+
+music_data = load_music_data()
+
+
+def song_entry(track):
+    """The part of a track worth saving (not the temporary audio file)."""
+    return {
+        "title": track["title"],
+        "page_url": track["page_url"],
+        "duration": track.get("duration"),
+        "thumbnail": track.get("thumbnail"),
+    }
+
+
+def recent_songs(user_id):
+    return music_data["history"].get(str(user_id), [])
+
+
+def record_history(user_id, track):
+    if not track.get("page_url"):
+        return
+    songs = music_data["history"].setdefault(str(user_id), [])
+    songs[:] = [song for song in songs if song["page_url"] != track["page_url"]]
+    songs.insert(0, song_entry(track))
+    del songs[HISTORY_LIMIT:]
+    save_music_data()
+
+
+def clean_name(name):
+    return " ".join(str(name or "").split()).lower()[:32]
+
+
+def user_playlists(user_id):
+    return music_data["playlists"].setdefault(str(user_id), {})
+
+
+def find_song(songs, text):
+    """Find a song by its link, its number in the list, or part of its title."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    for song in songs:
+        if song["page_url"] == text:
+            return song
+    if text.isdigit() and 1 <= int(text) <= len(songs):
+        return songs[int(text) - 1]
+    needle = text.lower()
+    for song in songs:
+        if needle in song["title"].lower():
+            return song
+    return None
+
+
+def add_songs_to_playlist(user_id, key, songs):
+    """Returns (number added, problem message or None)."""
+    playlists = user_playlists(user_id)
+    if key not in playlists:
+        if len(playlists) >= MAX_PLAYLISTS:
+            return 0, f"You can have up to {MAX_PLAYLISTS} playlists. Delete one with `/playlist delete` first."
+        playlists[key] = []
+
+    existing = playlists[key]
+    urls = {song["page_url"] for song in existing}
+    added, problem = 0, None
+    for song in songs:
+        if song["page_url"] in urls:
+            continue
+        if len(existing) >= MAX_PLAYLIST_SONGS:
+            problem = f"A playlist can hold up to {MAX_PLAYLIST_SONGS} songs."
+            break
+        existing.append(dict(song))
+        urls.add(song["page_url"])
+        added += 1
+    save_music_data()
+    return added, problem
+
+
+def song_lines(songs, limit=25):
+    lines = []
+    for index, song in enumerate(songs[:limit], start=1):
+        title = song["title"].replace("[", "(").replace("]", ")")
+        if len(title) > 55:
+            title = title[:54].rstrip() + "…"
+        line = f"`{index}.` [{discord.utils.escape_markdown(title)}]({song['page_url']})"
+        if song.get("duration"):
+            line += f" `{fmt_clock(song['duration'])}`"
+        lines.append(line)
+    if len(songs) > limit:
+        lines.append(f"*...and {len(songs) - limit} more*")
+    return "\n".join(lines)
+
+
+def song_choices(songs, current):
+    """Autocomplete choices for a list of saved songs. The value is the song's link."""
+    needle = (current or "").lower().strip()
+    choices = []
+    for index, song in enumerate(songs, start=1):
+        label = f"{index}. {song['title']}"[:100]
+        if needle and needle not in label.lower():
+            continue
+        value = song["page_url"] if len(song["page_url"]) <= 100 else str(index)
+        choices.append(app_commands.Choice(name=label, value=value))
+    return choices[:25]
+
+
+def spawn(coro):
+    """Run a coroutine in the background without waiting for it."""
+    task = asyncio.create_task(coro)
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    return task
+
+
+async def queue_song(ctx, query, record=True, quiet=False):
+    """Download a song and add it to the queue.
+
+    Returns the track, or None (after telling the user why, unless quiet).
+    """
+    async def tell(message):
+        if not quiet:
+            await ctx.send(message)
+
+    # The lock keeps songs in the order the commands were sent, even if several
+    # arrive together and one finishes downloading before another.
+    async with fetch_lock(ctx.guild.id):
+        try:
+            track = await asyncio.to_thread(fetch_track, query)
+        except TrackRejected as error:
+            await tell(str(error))
+            return None
+        except Exception as error:
+            print(f"Could not fetch {query!r}: {error}")
+            await tell("I couldn't find or load that. Try a different link or search.")
+            return None
+
+        if ctx.voice_client is None:
+            # Someone used /stop while this song was downloading.
+            await delete_file(track["path"])
+            await tell("I left the voice channel, so I dropped that song.")
+            return None
+
+        track["requested_by"] = ctx.author.display_name
+        queues.setdefault(ctx.guild.id, []).append(track)
+
+    if record:
+        record_history(ctx.author.id, track)
+    return track
+
+
+async def play_request(ctx, query):
+    """Join the voice channel, queue a song, and start playing if nothing is."""
+    vc = await ensure_voice(ctx)
+    if vc is None:
+        return
+
+    track = await queue_song(ctx, query)
+    if track is None:
+        return
+
+    vc = ctx.voice_client
+    if vc.is_playing() or vc.is_paused():
+        await ctx.send(f"Added to queue: **{track['title']}**")
+        return
+
+    started = await play_next(ctx.guild, ctx.channel, announce=False)
+    if started:
+        await ctx.send(embed=build_now_playing_embed(started))
+    else:
+        await ctx.send("I couldn't start that song. Please try again.")
+
+
+async def load_playlist(ctx, songs, name):
+    """Download a playlist's songs one by one, playing as soon as the first is ready."""
+    loaded = 0
+    stopped = False
+    try:
+        for song in songs:
+            if ctx.voice_client is None:
+                stopped = True  # someone used /stop
+                break
+            track = await queue_song(ctx, song["page_url"], record=False, quiet=True)
+            if track is None:
+                continue
+            loaded += 1
+            vc = ctx.voice_client
+            if vc and not vc.is_playing() and not vc.is_paused():
+                await play_next(ctx.guild, ctx.channel)
+    except Exception as error:
+        print(f"Loading playlist {name!r} failed: {error}")
+
+    if stopped:
+        return
+    if loaded == 0:
+        await ctx.send(f"I couldn't load any songs from **{name}**.")
+    elif loaded < len(songs):
+        await ctx.send(f"Loaded {loaded} of {len(songs)} songs from **{name}**. The rest couldn't be loaded.")
 
 
 # ---------------------------------------------------------------------------
@@ -772,6 +1045,10 @@ class SessionContext:
         self.guild = ctx.guild
         self.channel = ctx.channel
 
+    @property
+    def voice_client(self):
+        return self.guild.voice_client if self.guild else None
+
     async def send(self, *args, **kwargs):
         return await self.channel.send(*args, **kwargs)
 
@@ -900,7 +1177,7 @@ async def run_focus(ctx, session):
 async def on_ready():
     print(f"Logged in as {bot.user}")
     if not GROQ_API_KEY:
-        print("Note: GROQ_API_KEY is not set, so !chat is disabled.")
+        print("Note: GROQ_API_KEY is not set, so /chat is disabled.")
 
 
 # ---------------------------------------------------------------------------
@@ -945,54 +1222,51 @@ async def chat_reset(ctx):
 @commands.guild_only()
 async def play(ctx, *, query: str):
     await ctx.defer()  # looking up a song can take longer than the 3 second reply limit
-
-    vc = await ensure_voice(ctx)
-    if vc is None:
-        return
-
-    # The lock keeps songs in the order the commands were sent, even if several
-    # arrive together and one finishes downloading before another.
-    async with fetch_lock(ctx.guild.id):
-        try:
-            track = await asyncio.to_thread(fetch_track, query)
-        except TrackRejected as error:
-            await ctx.send(str(error))
-            return
-        except Exception as error:
-            print(f"Could not fetch {query!r}: {error}")
-            await ctx.send("I couldn't find or load that. Try a different link or search.")
-            return
-
-        if ctx.voice_client is None:
-            # Someone used /stop while this song was downloading.
-            await delete_file(track["path"])
-            await ctx.send("I left the voice channel, so I dropped that song.")
-            return
-
-        track["requested_by"] = ctx.author.display_name
-        queues.setdefault(ctx.guild.id, []).append(track)
-
-    vc = ctx.voice_client
-    if vc.is_playing() or vc.is_paused():
-        await ctx.send(f"Added to queue: **{track['title']}**")
-        return
-
-    started = await play_next(ctx.guild, ctx.channel, announce=False)
-    if started:
-        await ctx.send(embed=build_now_playing_embed(started))
-    else:
-        await ctx.send("I couldn't start that song. Please try again.")
+    await play_request(ctx, query)
 
 
-@bot.hybrid_command(name="skip", description="Skip the current song")
+@bot.hybrid_command(name="skip", description="Skip the current song, or remove a song from the queue")
+@app_commands.describe(song="Leave empty to skip the current song, or pick a song in the queue")
 @commands.guild_only()
-async def skip(ctx):
+async def skip(ctx, song: Optional[int] = None):
+    if song is not None and song < 0:
+        await ctx.send("Pick a song from the queue, or leave this empty to skip the current song.")
+        return
+
+    if song:  # a position in the queue
+        queue = queues.get(ctx.guild.id, [])
+        if not 1 <= song <= len(queue):
+            await ctx.send(f"There's no song #{song} in the queue. Use `/queue` to see it.")
+            return
+        track = queue.pop(song - 1)
+        await delete_file(track["path"])
+        await ctx.send(f"Removed **{track['title']}** (#{song}) from the queue.")
+        return
+
     vc = ctx.voice_client
     if vc and (vc.is_playing() or vc.is_paused()):
+        skip_flags.add(ctx.guild.id)  # so "repeat song" moves on instead of repeating
         vc.stop()  # triggers the next song automatically
         await ctx.send("Skipped.")
     else:
         await ctx.send("Nothing is playing.")
+
+
+@skip.autocomplete("song")
+async def skip_autocomplete(interaction: discord.Interaction, current: str):
+    queue = queues.get(interaction.guild_id, [])
+    playing = now_playing.get(interaction.guild_id)
+
+    choices = []
+    if playing:
+        choices.append(app_commands.Choice(name=f"Current song: {playing['title']}"[:100], value=0))
+    for index, track in enumerate(queue, start=1):
+        choices.append(app_commands.Choice(name=f"{index}. {track['title']}"[:100], value=index))
+
+    needle = (current or "").lower().strip()
+    if needle:
+        choices = [choice for choice in choices if needle in choice.name.lower()]
+    return choices[:25]
 
 
 @bot.hybrid_command(name="pause", description="Pause the music")
@@ -1027,12 +1301,14 @@ async def show_queue(ctx):
         await ctx.send("The queue is empty.")
         return
 
-    await ctx.send(embed=build_queue_embed(queue, current))
+    await ctx.send(embed=build_queue_embed(queue, current, loop_modes.get(ctx.guild.id, "off")))
 
 
 @bot.hybrid_command(name="stop", description="Stop the music, clear the queue and leave")
 @commands.guild_only()
 async def stop(ctx):
+    loop_modes.pop(ctx.guild.id, None)  # turn looping off so nothing is kept for another round
+
     # Clear first so nothing auto-plays next, and delete songs that never played.
     for track in queues.pop(ctx.guild.id, []):
         await delete_file(track["path"])
@@ -1076,6 +1352,259 @@ async def volume_down(ctx, step: app_commands.Range[int, 1, 100] = VOLUME_STEP):
         await ctx.send("The volume is already at 0%.")
         return
     await ctx.send(volume_text(change_volume(ctx.guild.id, current - step)))
+
+
+@bot.hybrid_command(name="loop", description="Loop the queue, repeat the current song, or turn looping off")
+@app_commands.describe(mode="queue: songs go to the back after they play. song: repeat the current song. Leave empty to toggle")
+@commands.guild_only()
+async def loop_command(ctx, mode: Optional[Literal["off", "queue", "song"]] = None):
+    current = loop_modes.get(ctx.guild.id, "off")
+    if mode is None:
+        mode = "off" if current != "off" else "queue"
+
+    if mode == "off":
+        loop_modes.pop(ctx.guild.id, None)
+        await ctx.send("Looping is off.")
+    elif mode == "queue":
+        loop_modes[ctx.guild.id] = "queue"
+        await ctx.send("Looping the queue. Songs go to the back of the queue after they play.")
+    else:
+        loop_modes[ctx.guild.id] = "song"
+        await ctx.send("Repeating the current song. Use `/skip` to move on, or `/loop off` to stop.")
+
+
+@bot.hybrid_command(name="recent", description="Show the songs you played recently")
+async def recent(ctx):
+    songs = recent_songs(ctx.author.id)
+    if not songs:
+        await ctx.send("You haven't played anything yet. Use `/play` to get started.", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title="Your recent songs",
+        description=song_lines(songs),
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text="Use /replay to play one again, or /playlist save to keep them in a playlist")
+    await ctx.send(embed=embed, ephemeral=True)
+
+
+@bot.hybrid_command(name="replay", description="Play one of your recent songs again")
+@app_commands.describe(song="Start typing to pick from your recent songs")
+@commands.guild_only()
+async def replay(ctx, song: str):
+    found = find_song(recent_songs(ctx.author.id), song)
+    if not found:
+        await ctx.send("I couldn't find that in your recent songs. Use `/recent` to see them.")
+        return
+
+    await ctx.defer()
+    await play_request(ctx, found["page_url"])
+
+
+@replay.autocomplete("song")
+async def replay_autocomplete(interaction: discord.Interaction, current: str):
+    return song_choices(recent_songs(interaction.user.id), current)
+
+
+@bot.hybrid_group(name="playlist", description="Make and play playlists from your recent songs")
+async def playlist(ctx):
+    if ctx.invoked_subcommand is None:
+        await ctx.send("Use `/playlist save`, `add`, `remove`, `show`, `list`, `play` or `delete`.")
+
+
+async def playlist_name_autocomplete(interaction: discord.Interaction, current: str):
+    needle = clean_name(current)
+    names = [name for name in user_playlists(interaction.user.id) if needle in name]
+    return [app_commands.Choice(name=name, value=name) for name in names[:25]]
+
+
+@playlist.command(name="save", description="Save your recent songs into a playlist (creates it, or adds to it)")
+@app_commands.describe(name="What to call the playlist", count="How many of your most recent songs to save")
+async def playlist_save(ctx, name: str, count: app_commands.Range[int, 1, HISTORY_LIMIT] = 10):
+    key = clean_name(name)
+    if not key:
+        await ctx.send("Give the playlist a name.")
+        return
+
+    recent_list = recent_songs(ctx.author.id)[:count]
+    if not recent_list:
+        await ctx.send("You haven't played anything yet, so there's nothing to save. Use `/play` first.")
+        return
+
+    # Saved in the order you played them (oldest first).
+    added, problem = add_songs_to_playlist(ctx.author.id, key, list(reversed(recent_list)))
+    total = len(user_playlists(ctx.author.id).get(key, []))
+    if problem and not added and key not in user_playlists(ctx.author.id):
+        await ctx.send(problem)
+        return
+
+    message = f"Saved {added} song{'s' if added != 1 else ''} to **{key}** ({total} in total)."
+    if added == 0 and not problem:
+        message = f"Those songs are already in **{key}**."
+    if problem:
+        message += f" {problem}"
+    await ctx.send(message + " Play it with `/playlist play`.")
+
+
+@playlist_save.autocomplete("name")
+async def playlist_save_name_autocomplete(interaction: discord.Interaction, current: str):
+    return await playlist_name_autocomplete(interaction, current)
+
+
+@playlist.command(name="add", description="Add one of your recent songs to a playlist")
+@app_commands.describe(name="The playlist", song="Start typing to pick from your recent songs")
+async def playlist_add(ctx, name: str, song: str):
+    key = clean_name(name)
+    if not key:
+        await ctx.send("Give the playlist a name.")
+        return
+
+    found = find_song(recent_songs(ctx.author.id), song)
+    if not found:
+        await ctx.send("I couldn't find that in your recent songs. Use `/recent` to see them.")
+        return
+
+    added, problem = add_songs_to_playlist(ctx.author.id, key, [found])
+    if problem:
+        await ctx.send(problem)
+    elif not added:
+        await ctx.send(f"**{found['title']}** is already in **{key}**.")
+    else:
+        await ctx.send(f"Added **{found['title']}** to **{key}**.")
+
+
+@playlist_add.autocomplete("name")
+async def playlist_add_name_autocomplete(interaction: discord.Interaction, current: str):
+    return await playlist_name_autocomplete(interaction, current)
+
+
+@playlist_add.autocomplete("song")
+async def playlist_add_song_autocomplete(interaction: discord.Interaction, current: str):
+    return song_choices(recent_songs(interaction.user.id), current)
+
+
+@playlist.command(name="remove", description="Remove a song from a playlist")
+@app_commands.describe(name="The playlist", song="Start typing to pick a song in it")
+async def playlist_remove(ctx, name: str, song: str):
+    key = clean_name(name)
+    songs = user_playlists(ctx.author.id).get(key)
+    if songs is None:
+        await ctx.send("You don't have a playlist with that name. Use `/playlist list` to see yours.")
+        return
+
+    found = find_song(songs, song)
+    if not found:
+        await ctx.send(f"I couldn't find that in **{key}**. Use `/playlist show` to see it.")
+        return
+
+    songs.remove(found)
+    save_music_data()
+    await ctx.send(f"Removed **{found['title']}** from **{key}**.")
+
+
+@playlist_remove.autocomplete("name")
+async def playlist_remove_name_autocomplete(interaction: discord.Interaction, current: str):
+    return await playlist_name_autocomplete(interaction, current)
+
+
+@playlist_remove.autocomplete("song")
+async def playlist_remove_song_autocomplete(interaction: discord.Interaction, current: str):
+    key = clean_name(getattr(interaction.namespace, "name", None))
+    return song_choices(user_playlists(interaction.user.id).get(key, []), current)
+
+
+@playlist.command(name="show", description="Show the songs in a playlist")
+@app_commands.describe(name="The playlist")
+async def playlist_show(ctx, name: str):
+    key = clean_name(name)
+    songs = user_playlists(ctx.author.id).get(key)
+    if songs is None:
+        await ctx.send("You don't have a playlist with that name. Use `/playlist list` to see yours.", ephemeral=True)
+        return
+    if not songs:
+        await ctx.send(f"**{key}** is empty. Add songs with `/playlist add` or `/playlist save`.", ephemeral=True)
+        return
+
+    embed = discord.Embed(title=f"Playlist: {key}", description=song_lines(songs), color=discord.Color.blurple())
+    embed.set_footer(text=f"{len(songs)} song{'s' if len(songs) != 1 else ''}")
+    await ctx.send(embed=embed, ephemeral=True)
+
+
+@playlist_show.autocomplete("name")
+async def playlist_show_name_autocomplete(interaction: discord.Interaction, current: str):
+    return await playlist_name_autocomplete(interaction, current)
+
+
+@playlist.command(name="list", description="List your playlists")
+async def playlist_list(ctx):
+    playlists = user_playlists(ctx.author.id)
+    if not playlists:
+        await ctx.send("You don't have any playlists yet. Play some songs, then use `/playlist save`.", ephemeral=True)
+        return
+
+    lines = [f"**{name}**: {len(songs)} song{'s' if len(songs) != 1 else ''}" for name, songs in playlists.items()]
+    await ctx.send("**Your playlists**\n" + "\n".join(lines), ephemeral=True)
+
+
+@playlist.command(name="delete", description="Delete a playlist")
+@app_commands.describe(name="The playlist to delete")
+async def playlist_delete(ctx, name: str):
+    key = clean_name(name)
+    playlists = user_playlists(ctx.author.id)
+    if key not in playlists:
+        await ctx.send("You don't have a playlist with that name. Use `/playlist list` to see yours.")
+        return
+
+    del playlists[key]
+    save_music_data()
+    await ctx.send(f"Deleted the playlist **{key}**.")
+
+
+@playlist_delete.autocomplete("name")
+async def playlist_delete_name_autocomplete(interaction: discord.Interaction, current: str):
+    return await playlist_name_autocomplete(interaction, current)
+
+
+@playlist.command(name="play", description="Queue every song in a playlist")
+@app_commands.describe(
+    name="The playlist",
+    shuffle="Play the songs in random order",
+    loop="Keep looping the queue so the playlist repeats",
+)
+@commands.guild_only()
+async def playlist_play(ctx, name: str, shuffle: bool = False, loop: bool = False):
+    key = clean_name(name)
+    songs = user_playlists(ctx.author.id).get(key)
+    if songs is None:
+        await ctx.send("You don't have a playlist with that name. Use `/playlist list` to see yours.")
+        return
+    if not songs:
+        await ctx.send(f"**{key}** is empty. Add songs with `/playlist add` or `/playlist save`.")
+        return
+
+    await ctx.defer()
+    vc = await ensure_voice(ctx)
+    if vc is None:
+        return
+
+    songs = list(songs)
+    if shuffle:
+        random.shuffle(songs)
+    if loop:
+        loop_modes[ctx.guild.id] = "queue"
+
+    extras = (" shuffled" if shuffle else "") + (" and looping" if loop and shuffle else " looping" if loop else "")
+    await ctx.send(
+        f"Loading **{key}** ({len(songs)} song{'s' if len(songs) != 1 else ''}{',' if extras else ''}{extras}). "
+        "The first song starts as soon as it's ready."
+    )
+    spawn(load_playlist(SessionContext(ctx), songs, key))
+
+
+@playlist_play.autocomplete("name")
+async def playlist_play_name_autocomplete(interaction: discord.Interaction, current: str):
+    return await playlist_name_autocomplete(interaction, current)
 
 
 # ---------------------------------------------------------------------------
@@ -1219,10 +1748,18 @@ async def commands_help(ctx):
         "**Music** (join a voice channel first)\n"
         "`/play` - Play or queue a song from a link or search\n"
         "`/pause` / `/resume` - Pause or resume\n"
-        "`/skip` - Skip the current song\n"
+        "`/skip` - Skip the current song, or pick a song in the queue to remove it\n"
         "`/queue` - Show what's playing and up next\n"
         "`/volume`, `/volumeup`, `/volumedown` - Change the volume\n"
+        "`/loop` - Loop the queue, repeat the current song, or turn looping off\n"
         "`/stop` - Stop, clear the queue, and leave\n\n"
+        "**Recent songs and playlists**\n"
+        "`/recent` - See the songs you played recently\n"
+        "`/replay` - Play one of your recent songs again\n"
+        "`/playlist save` - Save your recent songs into a playlist\n"
+        "`/playlist add` / `remove` - Add or remove a song\n"
+        "`/playlist show` / `list` / `delete` - Look at or delete playlists\n"
+        "`/playlist play` - Queue a whole playlist (optionally shuffled or looping)\n\n"
         "**Focus timer**\n"
         f"`/focus` - Start a timer ({MIN_FOCUS_MINUTES}-{MAX_FOCUS_MINUTES} minutes). "
         "Join a voice channel to hear a beep when it ends\n"

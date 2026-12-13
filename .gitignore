@@ -1,5 +1,27 @@
+# Secrets
 .env
-venv/
-__pycache__/
+.env.*
+!.env.example
 
+# Data the bot creates while running (contains Discord user IDs and listening history)
 focus_data.json
+focus_data.bak
+focus_data.tmp
+music_data.json
+music_data.bak
+music_data.tmp
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Logs
+*.log
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
